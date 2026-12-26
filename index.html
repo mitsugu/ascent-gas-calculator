@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>浮上ガス計算機</title>
+<style>
+:root{color-scheme:light;--bg:#eef5f7;--card:#fff;--ink:#0d2b3a;--sub:#4d6b78;--line:#c5d9df;--sea:#0b7a99;--ok:#137a4b;--warn:#8a5a00;--ng:#c22f2f}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#071a24;--card:#0e2734;--ink:#e3f1f5;--sub:#94b4c0;--line:#244655;--sea:#45c3e0;--ok:#55d696;--warn:#f0bd4f;--ng:#ff7b72}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,"Hiragino Sans","Noto Sans JP",sans-serif;line-height:1.6}
+main{max-width:760px;margin:auto;padding:20px 16px}
+h1{font-size:1.5rem;margin:0 0 12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+label{font-size:.85rem;color:var(--sub)}
+input{display:block;width:100%;margin-top:2px;padding:8px;font-size:1.1rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+section{background:var(--card);border-radius:10px;padding:16px;margin-top:16px}
+#verdict{font-size:1.35rem;font-weight:700;margin:0}
+#final{font-size:2rem;font-weight:700;margin:4px 0;font-variant-numeric:tabular-nums}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.ng{color:var(--ng)}
+svg{display:block;width:100%;height:auto;margin-top:8px}
+svg text{fill:var(--sub);font-size:12px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:.9rem}
+th,td{padding:4px;border-bottom:1px solid var(--line);text-align:right}
+th:first-child,td:first-child{text-align:left}
+small{color:var(--sub)}
+</style>
+</head>
+<body>
+<main>
+<h1>浮上ガス計算機</h1>
+<div class="grid">
+  <label>タンク容量 (L)<input id="vol" type="number" value="10" min="0.1" step="0.1"></label>
+  <label>現在ゲージ圧 (bar)<input id="press" type="number" value="100" min="0"></label>
+  <label>現在水深 (m)<input id="depth" type="number" value="18" min="0" step="0.1"></label>
+  <label>安全停止水深 (m、0で省略)<input id="stopD" type="number" value="5" min="0" step="0.1"></label>
+  <label>安全停止時間 (分、0で省略)<input id="stopT" type="number" value="3" min="0" step="0.5"></label>
+  <label>SAC (L/分、水面換算)<input id="sac" type="number" value="15" min="0.1" step="0.1"></label>
+  <label>ストレス乗数 (1以上)<input id="stress" type="number" value="1.5" min="1" step="0.1"></label>
+  <label>浮上速度 (m/分)<input id="rate" type="number" value="9" min="1" max="18"></label>
+  <label>リザーブ圧 (bar)<input id="reserve" type="number" value="50" min="0"></label>
+</div>
+
+<section aria-live="polite">
+  <p id="verdict"></p>
+  <p id="final"></p>
+  <p id="detail"></p>
+  <div id="chart"></div>
+  <table id="table"></table>
+</section>
+<p><small>目安の計算です。減圧停止の要否、深度による呼吸抵抗、水温、レギュレーターが残圧0まで供給できないことは考慮していません。ダイブコンピューターと指導団体の基準を優先してください。</small></p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const ids = ["vol","press","depth","stopD","stopT","sac","stress","rate","reserve"];
+const ata = d => 1 + d / 10;
+
+// 浮上の行程を作る
+function buildPlan(v, withStop) {
+  const seg = [];
+  // 停止水深より浅い場所にいるときは、今の水深で停止
+  const sd = Math.min(v.stopD, v.depth);
+  const stop = withStop && sd > 0 && v.stopT > 0;
+  let d = v.depth;
+  const ascend = to => {
+    if (d > to) {
+      const t = (d - to) / v.rate;
+      seg.push({name:`浮上 ${fmt(d)}→${fmt(to)} m`, from:d, to, t});
+      d = to;
+    }
+  };
+  if (stop) {
+    ascend(sd);
+    seg.push({name:`安全停止 ${fmt(sd)} m`, from:sd, to:sd, t:v.stopT});
+  }
+  ascend(0);
+  return seg;
+}
+
+// 行程を順にたどり、ガスが尽きる地点を探す
+function simulate(v, seg) {
+  const q = v.sac * v.stress;          // 水面でのガス消費 L/分
+  let gas = v.vol * v.press;           // 残りガス L
+  let need = 0, time = 0, out = null;
+  for (const s of seg) {
+    s.liters = q * s.t * ata((s.from + s.to) / 2);
+    need += s.liters;
+    if (!out && s.liters > gas + 1e-9) {
+      if (s.from === s.to) {           // 停止中に尽きる
+        const t = gas / (q * ata(s.from));
+        out = {depth:s.from, time:time + t, inStop:t};
+      } else {                         // 浮上中に尽きる(二次方程式を解く)
+        const R = s.from + s.from ** 2 / 20 - gas * v.rate / q;
+        const x = -10 + Math.sqrt(100 + 20 * R);
+        out = {depth:x, time:time + (s.from - x) / v.rate};
+      }
+    }
+    gas -= s.liters;
+    time += s.t;
+  }
+  return {need, time, out, left:gas / v.vol};
+}
+
+const fmt = n => Number(n.toFixed(1)).toString();
+
+function draw(v, seg, r) {
+  const total = r.time || 1, max = v.depth || 1;
+  const X = t => 40 + t / total * 540;
+  const Y = d => 20 + d / max * 160;
+  let t = 0, pts = `${X(0)},${Y(v.depth)}`;
+  for (const s of seg) { t += s.t; pts += ` ${X(t)},${Y(s.to)}`; }
+  let mark = "";
+  if (r.out) {
+    const x = X(r.out.time), y = Y(r.out.depth);
+    mark = `<circle cx="${x}" cy="${y}" r="7" fill="var(--ng)"/>
+      <text x="${Math.min(x + 10, 500)}" y="${y - 8}" style="fill:var(--ng)">エア切れ ${fmt(r.out.depth)} m</text>`;
+  }
+  $("chart").innerHTML = `<svg viewBox="0 0 600 200" role="img" aria-label="浮上の深度と時間のグラフ">
+    <line x1="40" y1="20" x2="580" y2="20" stroke="var(--sea)" stroke-dasharray="6 4"/>
+    <text x="2" y="24">水面</text><text x="2" y="184">${fmt(v.depth)}m</text>
+    <text x="580" y="196" text-anchor="end">${fmt(r.time)}分</text>
+    <polyline points="${pts}" fill="none" stroke="var(--sea)" stroke-width="3"/>${mark}</svg>`;
+}
+
+function show(cls, title, detail) {
+  $("verdict").className = cls;
+  $("verdict").textContent = title;
+  $("detail").textContent = detail;
+}
+
+function update() {
+  const v = {};
+  let valid = true;
+  for (const id of ids) {
+    v[id] = $(id).valueAsNumber;
+    if (!Number.isFinite(v[id]) || v[id] < 0) valid = false;
+  }
+  if (!valid || v.vol <= 0 || v.sac <= 0 || v.rate <= 0 || v.stress < 1) {
+    show("ng", "入力を確認してください", "すべて0以上の数値、容量・SAC・浮上速度は0より大きく、ストレス乗数は1以上にしてください。");
+    $("chart").innerHTML = $("table").innerHTML = $("final").textContent = "";
+    return;
+  }
+  const seg = buildPlan(v, true);
+  const r = simulate(v, seg);
+  const needBar = r.need / v.vol;
+
+  if (r.out) {
+    let detail = `浮上開始から${fmt(r.out.time)}分後、水深${fmt(r.out.depth)} mでエアがなくなります`;
+    if (r.out.inStop !== undefined) detail += `(安全停止を始めて${fmt(r.out.inStop)}分後)`;
+    detail += `。必要 ${Math.ceil(needBar)} bar / 現在 ${fmt(v.press)} bar。`;
+    const direct = simulate(v, buildPlan(v, false));
+    if (!direct.out) detail += ` 安全停止を省略すれば、残圧 約${Math.floor(direct.left)} barで水面に到達できる計算です。`;
+    show("ng", "この計画では浮上できません", detail);
+  } else {
+    const low = r.left < v.reserve;
+    show(low ? "warn" : "ok",
+      low ? "浮上可能。ただしリザーブを割ります" : "浮上可能です",
+      `所要 ${fmt(r.time)}分、必要 ${Math.ceil(needBar)} bar。`);
+  }
+  // 水面到達時の残圧。足りない場合は不足分を示す
+  $("final").textContent = r.out
+    ? `最終残圧 0 bar(${Math.ceil(-r.left)} bar 不足)`
+    : `最終残圧 約${Math.floor(r.left)} bar`;
+  draw(v, seg, r);
+  let remain = v.press;
+  $("table").innerHTML = "<tr><th>行程</th><th>分</th><th>消費 L</th><th>消費 bar</th><th>残圧 bar</th></tr>" +
+    seg.map(s => { remain -= s.liters / v.vol; return `<tr><td>${s.name}</td><td>${fmt(s.t)}</td><td>${fmt(s.liters)}</td><td>${fmt(s.liters / v.vol)}</td><td>${fmt(Math.max(0, remain))}</td></tr>`; }).join("");
+}
+
+ids.forEach(id => $(id).addEventListener("input", update));
+update();
+</script>
+</body>
+</html>
